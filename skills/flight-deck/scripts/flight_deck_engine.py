@@ -18,13 +18,24 @@ Plus Linear-Grade Productivity Shell:
 import os
 import sys
 import json
-import ast
 import re
 import math
 import argparse
 import subprocess
 from pathlib import Path
 from collections import defaultdict
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from graph_analyzer import (
+    analyze_workspace,
+    build_workspace_graph,
+    compute_architecture_metrics,
+    compute_blast_tiers,
+    extract_ast_symbols_and_code,
+)
 
 def get_git_diff_details(repo_root: Path):
     """Extracts git status, numstat, and diff hunks per file, with fallback for non-git workspaces."""
@@ -90,133 +101,6 @@ def get_git_diff_details(repo_root: Path):
 
     return files_info, is_git_repo
 
-def extract_ast_symbols_and_code(abs_path: Path, max_code_lines=100):
-    """Extracts symbols and raw code lines for deep topographic zoom."""
-    symbols = []
-    code_lines = []
-    
-    try:
-        with open(abs_path, 'r', encoding='utf-8', errors='ignore') as fp:
-            raw_content = fp.read()
-
-        raw_split = raw_content.splitlines()
-        code_lines = [{"num": i + 1, "text": l} for i, l in enumerate(raw_split[:max_code_lines])]
-
-        if abs_path.suffix == '.py':
-            tree = ast.parse(raw_content, filename=str(abs_path))
-            for node in ast.iter_child_nodes(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    symbols.append({
-                        "kind": "fn",
-                        "name": node.name,
-                        "line": getattr(node, 'lineno', 0),
-                        "args": [a.arg for a in node.args.args]
-                    })
-                elif isinstance(node, ast.ClassDef):
-                    symbols.append({
-                        "kind": "class",
-                        "name": node.name,
-                        "line": getattr(node, 'lineno', 0),
-                        "methods": [sub.name for sub in node.body if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))]
-                    })
-        elif abs_path.suffix in ('.js', '.ts', '.jsx', '.tsx'):
-            fn_re = re.compile(r"""(?:function\s+([a-zA-Z0-9_$]+)|(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>|class\s+([a-zA-Z0-9_$]+))""")
-            for i, line in enumerate(raw_split[:max_code_lines]):
-                m = fn_re.search(line)
-                if m:
-                    name = m.group(1) or m.group(2) or m.group(3)
-                    kind = "class" if "class" in line else "fn"
-                    symbols.append({"kind": kind, "name": name, "line": i + 1, "args": []})
-
-    except Exception:
-        pass
-
-    return symbols, code_lines
-
-def build_workspace_graph(repo_root: Path, max_files=200):
-    """Discovers files and maps dependency imports."""
-    dependencies = defaultdict(set)
-    dependents = defaultdict(set)
-    file_data = {}
-    known_py_files = {}
-
-    for root, dirs, files in os.walk(repo_root):
-        dirs[:] = [d for d in dirs if d not in {'.git', '.agents', '__pycache__', 'node_modules', '.venv', 'venv', '.gemini', 'dist', 'build', '.idea'}]
-        for f in files:
-            p = (Path(root) / f).resolve()
-            rel_str = str(p.relative_to(repo_root)).replace('\\', '/')
-            if f.endswith(('.py', '.js', '.jsx', '.ts', '.tsx', '.json', '.md', '.html', '.css', '.go', '.rs', '.sh', '.yml', '.yaml')):
-                if f.endswith('.py'):
-                    known_py_files[p] = rel_str
-                file_data[rel_str] = {"abs": p, "name": f}
-            if len(file_data) >= max_files:
-                break
-        if len(file_data) >= max_files:
-            break
-
-    for rel_str, meta in file_data.items():
-        abs_p = meta["abs"]
-        if rel_str.endswith('.py'):
-            try:
-                with open(abs_p, 'r', encoding='utf-8', errors='ignore') as fp:
-                    tree = ast.parse(fp.read(), filename=str(abs_p))
-                for node in ast.walk(tree):
-                    target_cand = None
-                    if isinstance(node, ast.Import):
-                        for a in node.names:
-                            m_path = a.name.replace('.', '/')
-                            for cand in [repo_root / f"{m_path}.py", repo_root / m_path / "__init__.py"]:
-                                if cand.resolve() in known_py_files:
-                                    target_cand = known_py_files[cand.resolve()]
-                                    break
-                    elif isinstance(node, ast.ImportFrom):
-                        mod = node.module or ""
-                        if node.level > 0:
-                            cdir = abs_p.parent
-                            for _ in range(node.level - 1):
-                                cdir = cdir.parent
-                            t_base = cdir / mod.replace('.', '/') if mod else cdir
-                            for cand in [t_base.with_suffix('.py'), t_base / '__init__.py']:
-                                if cand.resolve() in known_py_files:
-                                    target_cand = known_py_files[cand.resolve()]
-                                    break
-                        else:
-                            m_path = mod.replace('.', '/')
-                            for cand in [repo_root / f"{m_path}.py", repo_root / m_path / "__init__.py"]:
-                                if cand.resolve() in known_py_files:
-                                    target_cand = known_py_files[cand.resolve()]
-                                    break
-
-                    if target_cand and target_cand != rel_str:
-                        dependencies[rel_str].add(target_cand)
-                        dependents[target_cand].add(rel_str)
-            except Exception:
-                pass
-
-        elif rel_str.endswith(('.js', '.ts', '.jsx', '.tsx')):
-            try:
-                with open(abs_p, 'r', encoding='utf-8', errors='ignore') as fp:
-                    for line in fp:
-                        m = re.search(r"""(?:import|require)\s*\(?['"](\.[^'"]+)['"]""", line)
-                        if m:
-                            imp_sub = m.group(1)
-                            resolved_dir = abs_p.parent
-                            for cand_ext in ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.js']:
-                                cand = (resolved_dir / (imp_sub + cand_ext)).resolve()
-                                if cand.is_file():
-                                    try:
-                                        target_cand = str(cand.relative_to(repo_root)).replace('\\', '/')
-                                        if target_cand != rel_str:
-                                            dependencies[rel_str].add(target_cand)
-                                            dependents[target_cand].add(rel_str)
-                                            break
-                                    except Exception:
-                                        pass
-            except Exception:
-                pass
-
-    return file_data, dependencies, dependents
-
 def parse_transcript_events(transcript_path: Path, repo_root: Path):
     """Reconstructs the agent flight path from transcript.jsonl."""
     steps = []
@@ -278,37 +162,6 @@ def parse_transcript_events(transcript_path: Path, repo_root: Path):
 
     return steps, file_events, test_runs
 
-def compute_blast_tiers(modified_files, dependents, file_events):
-    """0=Epicenter (modified), 1=Direct Ripple, 2=Transitive, 3=Inspected."""
-    tier_map = {}
-    tier_0 = set(modified_files.keys())
-    for f, evs in file_events.items():
-        if any(e["type"] == "edit" for e in evs):
-            tier_0.add(f)
-
-    for f in tier_0:
-        tier_map[f] = 0
-
-    tier_1 = set()
-    for f in tier_0:
-        for dep in dependents.get(f, []):
-            if dep not in tier_map:
-                tier_1.add(dep)
-                tier_map[dep] = 1
-
-    tier_2 = set()
-    for f in tier_1:
-        for dep in dependents.get(f, []):
-            if dep not in tier_map:
-                tier_2.add(dep)
-                tier_map[dep] = 2
-
-    for f in file_events:
-        if f not in tier_map:
-            tier_map[f] = 3
-
-    return tier_map
-
 def generate_code_earth_deck(repo_name, repo_root, file_data, tier_map, git_info, dependencies, dependents, steps, file_events, test_runs):
     """Generates the multi-perspective Code Earth workspace visualizer with 4 switchable views."""
 
@@ -360,13 +213,16 @@ def generate_code_earth_deck(repo_name, repo_root, file_data, tier_map, git_info
             if tgt in included_files:
                 links.append({"source": src, "target": tgt})
 
+    analytics = compute_architecture_metrics(file_data, dependencies, dependents, tier_map=tier_map)
+
     payload = {
         "repo": repo_name,
         "nodes": nodes,
         "links": links,
         "modules": dict(modules),
         "steps": steps,
-        "testRuns": test_runs
+        "testRuns": test_runs,
+        "analytics": analytics,
     }
 
     payload_json = json.dumps(payload)
@@ -2237,18 +2093,18 @@ def main():
     parser.add_argument("--workspace", default=os.getcwd())
     parser.add_argument("--transcript", default=None)
     parser.add_argument("--output", default="flight_deck.html")
+    parser.add_argument("--json-only", action="store_true", help="Emit machine-readable blast-radius & Tarjan cycle JSON instead of HTML.")
     args = parser.parse_args()
 
     repo_root = Path(args.workspace).resolve()
     print(f"[*] Planetary scan of: {repo_root}")
 
     git_info, is_git = get_git_diff_details(repo_root)
-    file_data, dependencies, dependents = build_workspace_graph(repo_root)
 
     transcript_path = None
     if args.transcript:
         transcript_path = Path(args.transcript).resolve()
-    else:
+    elif not args.json_only:
         home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME", ""))
         brain_dir = home / ".gemini" / "antigravity" / "brain"
         if brain_dir.exists():
@@ -2259,6 +2115,16 @@ def main():
                     break
 
     steps, file_events, test_runs = parse_transcript_events(transcript_path, repo_root)
+
+    if args.json_only:
+        report = analyze_workspace(repo_root, modified_files=git_info, file_events=file_events)
+        out_p = Path(args.output).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"[+] Code Earth JSON blast-radius analysis written to: {out_p}")
+        return 0
+
+    file_data, dependencies, dependents = build_workspace_graph(repo_root)
     tier_map = compute_blast_tiers(git_info, dependents, file_events)
 
     deck_html = generate_code_earth_deck(

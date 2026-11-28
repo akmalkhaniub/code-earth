@@ -39,12 +39,28 @@ Code Earth is a native Antigravity plugin. Once installed, simply ask:
 - *"Launch agent flight deck"*
 
 ### Running as Standalone CLI
-You can generate a standalone HTML visualizer for any codebase:
+You can generate a standalone HTML visualizer or a CI-ready JSON blast-radius report for any polyglot codebase (Python, JavaScript/TypeScript, Go, Rust):
 
 ```bash
+# Interactive 4-perspective HTML deck
 python skills/flight-deck/scripts/flight_deck_engine.py \
   --workspace "/path/to/repo" \
   --output "code_earth.html"
+
+# Machine-readable blast radius & Tarjan SCC cycle report (CI/CD)
+python skills/flight-deck/scripts/flight_deck_engine.py \
+  --workspace "/path/to/repo" \
+  --json-only \
+  --output "blast_radius.json"
+```
+
+### Polyglot Graph Analytics & MCP `2026-07-28` Bridge
+- **`graph_analyzer.py`**: Maps cross-file imports across Python (`ast`), TypeScript/JavaScript, Go (`go.mod` + local package imports), and Rust (`mod` / `use crate::`), runs $O(V+E)$ Tarjan strongly connected components (SCC) cycle detection, and computes per-file fan-in, fan-out, and Martin instability $I$.
+- **`code_earth_mcp.py`**: Exposes `code_earth_scan_blast_radius`, `code_earth_detect_cycles`, and `code_earth_get_file_anatomy` as read-only MCP `2026-07-28` tools with stateless `Mcp-Method` / `Mcp-Name` routing.
+
+### Running Tests
+```bash
+pytest tests -v
 ```
 
 Open `code_earth.html` in any browser or click `⛶ Fullscreen` (or press `F11`) for a borderless canvas experience.
