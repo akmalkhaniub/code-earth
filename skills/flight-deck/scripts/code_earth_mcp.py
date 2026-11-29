@@ -6,12 +6,42 @@ as read-only MCP tools with stateless Mcp-Method / Mcp-Name edge header routing.
 
 from __future__ import annotations
 
+import re
+import secrets
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from graph_analyzer import analyze_workspace, extract_ast_symbols_and_code
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
+_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$", re.IGNORECASE)
+
+
+def _parse_or_create_traceparent(traceparent: Optional[str] = None) -> Dict[str, Any]:
+    span_id = secrets.token_hex(8)
+    if isinstance(traceparent, str):
+        match = _TRACEPARENT_RE.match(traceparent.strip())
+        if match:
+            trace_id, parent_span_id, flags = match.groups()
+            if trace_id != "0" * 32 and parent_span_id != "0" * 16:
+                t_id = trace_id.lower()
+                p_id = parent_span_id.lower()
+                f_hex = flags.lower()
+                return {
+                    "trace_id": t_id,
+                    "parent_span_id": p_id,
+                    "span_id": span_id,
+                    "traceparent": f"00-{t_id}-{span_id}-{f_hex}",
+                    "propagated": True,
+                }
+    trace_id = secrets.token_hex(16)
+    return {
+        "trace_id": trace_id,
+        "parent_span_id": None,
+        "span_id": span_id,
+        "traceparent": f"00-{trace_id}-{span_id}-01",
+        "propagated": False,
+    }
 
 MCP_TOOLS_MANIFEST = [
     {
@@ -74,6 +104,25 @@ MCP_TOOLS_MANIFEST = [
                 "max_code_lines": {"type": "integer", "default": 120},
             },
             "required": ["file_path"],
+        },
+    },
+    {
+        "name": "code_earth_suggest_cycle_breakers",
+        "description": "Ranks minimum-disruption edges to sever inside each Tarjan SCC cycle and suggests dependency-inversion refactorings.",
+        "annotations": {
+            "title": "Suggest Minimum Cycle-Breaker Cuts",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "description": "Repository root path."},
+                "max_files": {"type": "integer", "default": 200},
+            },
+            "required": ["workspace"],
         },
     },
 ]
@@ -145,6 +194,20 @@ def dispatch_mcp_tool(tool_name: str, arguments: Optional[Dict[str, Any]] = None
             "line_count": len(code_lines),
         }
 
+    if tool_name == "code_earth_suggest_cycle_breakers":
+        workspace = Path(args.get("workspace", ".")).resolve()
+        if not workspace.exists():
+            return {"error": f"Workspace not found: {workspace}"}
+        max_files = int(args.get("max_files", 200))
+        report = analyze_workspace(workspace, max_files=max_files)
+        breakers = report["analytics"]["cycle_breakers"]
+        return {
+            "repo": report["repo"],
+            "cycle_count": report["analytics"]["cycle_count"],
+            "recommendations": breakers,
+            "status": "ACTION_REQUIRED" if breakers else "DAG_CLEAN",
+        }
+
     return {"error": f"Unknown MCP tool: {tool_name}"}
 
 
@@ -152,15 +215,23 @@ def dispatch_mcp_header_request(
     headers: Dict[str, str],
     arguments: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Route stateless MCP 2026-07-28 requests via Mcp-Method and Mcp-Name headers."""
+    """Route stateless MCP 2026-07-28 requests via Mcp-Method and Mcp-Name headers with W3C OTel traceparent continuity."""
     normalized = {k.lower(): v for k, v in (headers or {}).items()}
     method = normalized.get("mcp-method", "tools/list").strip()
     tool_name = normalized.get("mcp-name", "").strip()
+    args = dict(arguments or {})
+    meta_in = args.pop("_meta", None) if isinstance(args.get("_meta"), dict) else {}
+    incoming_tp = normalized.get("traceparent") or (meta_in.get("traceparent") if isinstance(meta_in, dict) else None)
+    otel = _parse_or_create_traceparent(incoming_tp)
 
     if method == "tools/list":
-        return get_mcp_manifest()
+        res = get_mcp_manifest()
+        res["_meta"] = {"otel": otel}
+        return res
     if method == "tools/call":
         if not tool_name:
-            return {"error": "Missing Mcp-Name header for tools/call"}
-        return dispatch_mcp_tool(tool_name, arguments or {})
-    return {"error": f"Unsupported Mcp-Method: {method}"}
+            return {"error": "Missing Mcp-Name header for tools/call", "_meta": {"otel": otel}}
+        res = dispatch_mcp_tool(tool_name, args)
+        res["_meta"] = {"otel": otel}
+        return res
+    return {"error": f"Unsupported Mcp-Method: {method}", "_meta": {"otel": otel}}

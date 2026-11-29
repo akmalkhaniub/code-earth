@@ -112,15 +112,38 @@ def test_mcp_2026_header_dispatch_for_code_earth(tmp_path: Path):
 
     manifest = dispatch_mcp_header_request({"Mcp-Method": "tools/list"})
     assert manifest["protocolVersion"] == "2026-07-28"
-    assert len(manifest["tools"]) == 3
+    assert len(manifest["tools"]) == 4
     assert all(t["annotations"]["readOnlyHint"] is True for t in manifest["tools"])
 
+    incoming_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    parent_span_id = "00f067aa0ba902b7"
     cycles = dispatch_mcp_header_request(
-        {"Mcp-Method": "tools/call", "Mcp-Name": "code_earth_detect_cycles"},
+        {
+            "Mcp-Method": "tools/call",
+            "Mcp-Name": "code_earth_detect_cycles",
+            "traceparent": f"00-{incoming_trace_id}-{parent_span_id}-01",
+        },
         arguments={"workspace": str(tmp_path)},
     )
     assert cycles["status"] == "CYCLES_DETECTED"
     assert cycles["cycles"] == [["x.py", "y.py"]]
+    assert cycles["_meta"]["otel"]["trace_id"] == incoming_trace_id
+    assert cycles["_meta"]["otel"]["parent_span_id"] == parent_span_id
+    assert cycles["_meta"]["otel"]["span_id"] != parent_span_id
+    assert cycles["_meta"]["otel"]["propagated"] is True
+
+    breakers = dispatch_mcp_header_request(
+        {"Mcp-Method": "tools/call", "Mcp-Name": "code_earth_suggest_cycle_breakers"},
+        arguments={"workspace": str(tmp_path)},
+    )
+    assert breakers["status"] == "ACTION_REQUIRED"
+    assert breakers["cycle_count"] == 1
+    assert breakers["recommendations"][0]["cut_edge"]["from"] in {"x.py", "y.py"}
+    assert breakers["recommendations"][0]["strategy"] in {
+        "invert_dependency_interface",
+        "extract_shared_protocol",
+        "self_import_cleanup",
+    }
 
     blast = dispatch_mcp_header_request(
         {"Mcp-Method": "tools/call", "Mcp-Name": "code_earth_scan_blast_radius"},
@@ -135,3 +158,17 @@ def test_mcp_2026_header_dispatch_for_code_earth(tmp_path: Path):
     )
     assert anatomy["symbol_count"] == 1
     assert anatomy["symbols"][0]["name"] == "ping"
+
+
+def test_cycle_breaker_prefers_lowest_target_fan_in(tmp_path: Path):
+    # hub.py is imported by a.py, b.py, and leaf.py (fan-in=3); b.py has fan-in=1
+    (tmp_path / "hub.py").write_text("import b\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("import hub\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("import hub\n", encoding="utf-8")
+    (tmp_path / "leaf.py").write_text("import hub\n", encoding="utf-8")
+
+    report = analyze_workspace(tmp_path)
+    breakers = report["analytics"]["cycle_breakers"]
+    assert len(breakers) == 1
+    assert breakers[0]["cut_edge"] == {"from": "hub.py", "to": "b.py"}
+    assert breakers[0]["target_fan_in"] == 1

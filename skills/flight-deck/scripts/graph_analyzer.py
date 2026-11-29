@@ -372,6 +372,54 @@ def detect_circular_dependencies(
     return sorted(cycles, key=lambda c: (len(c), c[0]))
 
 
+def suggest_cycle_breakers(
+    cycles: List[List[str]],
+    dependencies: Dict[str, Set[str]],
+    dependents: Dict[str, Set[str]],
+) -> List[Dict[str, Any]]:
+    """
+    Propose minimum-disruption dependency cuts to break each Tarjan SCC cycle.
+    Ranks internal directed edges (u -> v) by lowest target fan-in so decoupling
+    a single boundary interface resolves the circular dependency with minimal ripple.
+    """
+    recommendations: List[Dict[str, Any]] = []
+    for idx, scc in enumerate(cycles, start=1):
+        scc_set = set(scc)
+        candidate_edges: List[Tuple[int, int, str, str]] = []
+        for u in sorted(scc_set):
+            for v in sorted(dependencies.get(u, ())):
+                if v in scc_set:
+                    target_fan_in = len(dependents.get(v, ()))
+                    source_fan_out = len(dependencies.get(u, ()))
+                    candidate_edges.append((target_fan_in, -source_fan_out, u, v))
+
+        if not candidate_edges:
+            continue
+
+        candidate_edges.sort()
+        best_fan_in, _, best_u, best_v = candidate_edges[0]
+        strategy = (
+            "self_import_cleanup"
+            if best_u == best_v
+            else ("extract_shared_protocol" if best_fan_in > 1 else "invert_dependency_interface")
+        )
+        recommendations.append(
+            {
+                "cycle_id": f"SCC-{idx:02d}",
+                "scc_size": len(scc),
+                "cycle_nodes": scc,
+                "cut_edge": {"from": best_u, "to": best_v},
+                "target_fan_in": best_fan_in,
+                "strategy": strategy,
+                "rationale": (
+                    f"Breaking '{best_u} -> {best_v}' affects the lowest target fan-in ({best_fan_in}) "
+                    f"inside {len(scc)}-node SCC; extract a thin interface/types module or invert control."
+                ),
+            }
+        )
+    return recommendations
+
+
 def compute_architecture_metrics(
     file_data: Dict[str, Dict[str, Any]],
     dependencies: Dict[str, Set[str]],
@@ -417,11 +465,14 @@ def compute_architecture_metrics(
         "tier_3_inspected": sum(1 for v in tier_map.values() if v == 3),
     }
 
+    cycle_breakers = suggest_cycle_breakers(cycles, dependencies, dependents)
+
     return {
         "total_files": len(all_files),
         "total_edges": total_edges,
         "cycle_count": len(cycles),
         "cycles": cycles,
+        "cycle_breakers": cycle_breakers,
         "tier_counts": tier_counts,
         "top_hubs": top_hubs,
         "files": per_file,
